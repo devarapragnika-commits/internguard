@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from html.parser import HTMLParser
 
+from backend.services.company_domain import is_job_board_url
+
 MAX_LISTING_CHARS = 15_000
 MIN_BLOCK_CHARS = 40
 
@@ -47,21 +49,26 @@ _IDS = {
 }
 _CLASSES = {
     "jobs-description__content": "jobs-description__content",
+    "jobs-description-content__text": "jobs-description__content",
+    "show-more-less-html__markup": "jobs-description__content",
     "jobs-box__html-content": "jobs-box__html-content",
     "jobsearch-JobComponent-description": "jobsearch-JobComponent-description",
     "jobsearch-jobDescriptionText": "jobDescriptionText",
     "msg-s-event-listitem__body": "message",
     "msg-s-event-listitem__message-bubble": "message",
 }
-_PRIORITY = (
+_DESCRIPTION = (
     "job-details",
     "jobs-description__content",
     "jobs-box__html-content",
     "jobDescriptionText",
     "jobsearch-JobComponent-description",
-    "message",
-    "main",
 )
+_PRIORITY = (*_DESCRIPTION, "message", "main")
+_TITLE_CLASSES = {
+    "job-details-jobs-unified-top-card__job-title",
+    "jobsearch-JobInfoHeader-title",
+}
 
 
 def extract_listing_text(html: str) -> str:
@@ -81,11 +88,13 @@ class _ListingParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.title = ""
-        self.blocks: dict[str, list[str]] = {key: [] for key in _PRIORITY}
+        self.blocks: dict[str, list[tuple[str, list[str]]]] = {key: [] for key in _PRIORITY}
         self._skip = 0
         self._title_depth = 0
         self._title_buf: list[str] = []
-        self._captures: list[tuple[str, int, list[str]]] = []
+        self._title_preferred = False
+        self._pending_preferred = False
+        self._captures: list[list] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _SKIP:
@@ -95,17 +104,23 @@ class _ListingParser(HTMLParser):
             return
         found = {key: (value or "") for key, value in attrs}
         classes = (found.get("class") or "").split()
-        if tag == "h1" and not self.title and self._title_depth == 0:
-            self._title_depth = 1
-            self._title_buf = []
+        preferred = bool(_TITLE_CLASSES.intersection(classes))
+        if tag == "h1" and self._title_depth == 0 and (not self._title_preferred or preferred):
+            if not self.title or preferred:
+                self._title_depth = 1
+                self._title_buf = []
+                self._pending_preferred = preferred
         elif self._title_depth:
             self._title_depth += 1
         key = _block_key(tag, found, classes)
         if key:
-            self._captures.append((key, 1, []))
+            self._captures.append([key, 1, [], []])
         elif self._captures:
-            name, depth, buf = self._captures[-1]
-            self._captures[-1] = (name, depth + 1, buf)
+            self._captures[-1][1] += 1
+        href = (found.get("href") or "").strip()
+        if tag == "a" and href:
+            for capture in self._captures:
+                capture[3].append(href)
         if tag in _VOID:
             self._leave()
 
@@ -122,9 +137,8 @@ class _ListingParser(HTMLParser):
 
     def _leave(self) -> None:
         if self._captures:
-            key, depth, buf = self._captures[-1]
-            if depth > 1:
-                self._captures[-1] = (key, depth - 1, buf)
+            if self._captures[-1][1] > 1:
+                self._captures[-1][1] -= 1
             else:
                 self._finish_capture()
         if self._title_depth:
@@ -135,36 +149,40 @@ class _ListingParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip:
             return
-        if self._captures:
-            self._captures[-1][2].append(data)
+        for capture in self._captures:
+            capture[2].append(data)
         if self._title_depth:
             self._title_buf.append(data)
 
     def _finish_capture(self) -> None:
         if not self._captures:
             return
-        key, _depth, buf = self._captures.pop()
+        key, _depth, buf, hrefs = self._captures.pop()
         text = _clean_text("".join(buf))
         if text:
-            self.blocks[key].append(text)
+            self.blocks[key].append((text, list(hrefs)))
 
     def _finish_title(self) -> None:
-        if not self.title:
-            self.title = _clean_text("".join(self._title_buf))
+        title = _clean_text("".join(self._title_buf))
+        if title and (not self.title or self._pending_preferred):
+            self.title = title
+            self._title_preferred = self._pending_preferred
         self._title_depth = 0
         self._title_buf = []
 
     def best_body(self) -> str:
-        for key in _PRIORITY:
-            parts = [part for part in self.blocks[key] if part]
-            if not parts:
-                continue
-            if key == "message":
-                text = "\n\n".join(parts)
-            else:
-                text = parts[0]
-            if len(text) >= MIN_BLOCK_CHARS or key == "message" and text:
-                return text
+        descriptions = [part for key in _DESCRIPTION for part in self.blocks[key]]
+        chosen = _longest(descriptions)
+        if chosen is not None:
+            return _with_links(*chosen)
+        messages = [part for part in self.blocks["message"] if part[0]]
+        if messages:
+            text = "\n\n".join(part[0] for part in messages)
+            hrefs = [href for part in messages for href in part[1]]
+            return _with_links(text, hrefs)
+        chosen = _longest(self.blocks["main"])
+        if chosen is not None:
+            return _with_links(*chosen)
         return ""
 
 
@@ -188,6 +206,27 @@ def _merge_title(title: str, body: str) -> str:
             return text
         return f"{heading}\n\n{text}"
     return text or heading
+
+
+def _longest(parts: list[tuple[str, list[str]]]) -> tuple[str, list[str]] | None:
+    long = [part for part in parts if len(part[0]) >= MIN_BLOCK_CHARS]
+    if not long:
+        return None
+    return max(long, key=lambda part: len(part[0]))
+
+
+def _with_links(text: str, hrefs: list[str]) -> str:
+    extra: list[str] = []
+    for href in hrefs:
+        cleaned = href.strip().rstrip(".,);]")
+        if not cleaned.lower().startswith(("http://", "https://")):
+            continue
+        if is_job_board_url(cleaned) or cleaned in text or cleaned in extra:
+            continue
+        extra.append(cleaned)
+    if not extra:
+        return text
+    return text + "\n" + "\n".join(extra)
 
 
 def _clean_text(text: str) -> str:

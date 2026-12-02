@@ -90,6 +90,19 @@ class CompanyDomainTests(unittest.TestCase):
         text = "Join Microsoft. http://jobs.example/apply"
         self.assertEqual(compare_claimed_company(text), compare_claimed_company(text))
 
+    def test_job_board_link_is_not_compared(self):
+        only_board = compare_claimed_company(
+            "Microsoft internship. https://www.linkedin.com/jobs/view/123"
+        )
+        later_offer = compare_claimed_company(
+            "Microsoft internship. https://www.linkedin.com/jobs/view/123 "
+            "http://microsoft.secure-login.tk/offer"
+        )
+        self.assertFalse(only_board["flagged"])
+        self.assertEqual(only_board["domain"], "")
+        self.assertTrue(later_offer["flagged"])
+        self.assertEqual(later_offer["domain"], "secure-login.tk")
+
     def test_lowercase_company_is_still_read(self):
         result = compare_claimed_company(
             "infosys internship",

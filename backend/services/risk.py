@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TypedDict
 
 from backend.linguistic import LINGUISTIC_SIGNALS, extract_linguistic_features
-from backend.services.company_domain import compare_claimed_company
+from backend.services.company_domain import compare_claimed_company, is_job_board_url
 from backend.services.company_list import check_verified_company
 from backend.services.lookalike_domain import LOOKALIKE_POINTS, detect_lookalike_domain
 from backend.services.mail import SliceFlags
@@ -308,8 +308,9 @@ def _extract_urls(text: str) -> list[str]:
     found: list[str] = []
     for match in _URL.finditer(text):
         url = match.group(0).rstrip(".,);]")
-        if url not in found:
-            found.append(url)
+        if is_job_board_url(url) or url in found:
+            continue
+        found.append(url)
         if len(found) == MAX_URLS:
             break
     return found

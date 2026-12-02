@@ -247,8 +247,25 @@ def _matches(company: str, label: str) -> bool:
     return SequenceMatcher(None, left, right).ratio() >= _MATCH_RATIO
 
 
+_JOB_BOARD_DOMAINS = frozenset({"linkedin.com", "lnkd.in", "licdn.com", "indeed.com"})
+
+
+def is_job_board_url(value: str | None) -> bool:
+    """True for a LinkedIn or Indeed link. Those are the page, not the offer."""
+    return _registrable_domain(_as_text(value).strip()) in _JOB_BOARD_DOMAINS
+
+
 def _comparison_domain(text: str, url: str | None, sender: str | None) -> tuple[str, str]:
-    for candidate in (_as_text(url).strip(), _first_url(text)):
+    seen: list[str] = []
+    explicit = _as_text(url).strip()
+    if explicit:
+        seen.append(explicit)
+    for found in _all_urls(text):
+        if found not in seen:
+            seen.append(found)
+    for candidate in seen:
+        if is_job_board_url(candidate):
+            continue
         domain = _registrable_domain(candidate)
         if domain:
             return domain, "url"
@@ -258,11 +275,13 @@ def _comparison_domain(text: str, url: str | None, sender: str | None) -> tuple[
     return "", ""
 
 
-def _first_url(text: str) -> str:
-    match = _URL.search(text)
-    if not match:
-        return ""
-    return match.group(0).rstrip(".,);]")
+def _all_urls(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _URL.finditer(text):
+        url = match.group(0).rstrip(".,);]")
+        if url not in found:
+            found.append(url)
+    return found
 
 
 def _sender_domain(sender: str) -> str:

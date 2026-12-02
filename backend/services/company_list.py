@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import TypedDict
 
-from backend.services.company_domain import compare_claimed_company, registrable_domain
+from backend.services.company_domain import compare_claimed_company, is_job_board_url, registrable_domain
 from backend.services.text_cleanup import clean_for_matching
 
 VERIFICATION_POINTS = 5
@@ -143,13 +143,15 @@ def _wording(text: str | None) -> str:
 
 
 def _domains(text: str | None, url: str | None, sender: str | None) -> list[str]:
-    if url and str(url).strip():
+    if url and str(url).strip() and not is_job_board_url(str(url)):
         domain = compare_claimed_company(text, url=url)["domain"]
         return [domain] if domain else []
     found: list[str] = []
     raw = text if isinstance(text, str) else "" if text is None else str(text)
     for match in _URL.finditer(raw):
         link = match.group(0).rstrip(".,);]")
+        if is_job_board_url(link):
+            continue
         domain = compare_claimed_company(raw, url=link)["domain"]
         if domain and domain not in found:
             found.append(domain)

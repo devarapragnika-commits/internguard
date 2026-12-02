@@ -77,36 +77,137 @@ function isListingUrl(url) {
   return url.includes('linkedin.com') || url.includes('indeed.com')
 }
 
-function showListingScore(scored) {
+function showListingScore(scored, tabId) {
   listingResultEl.hidden = false
   listingDetailEl.innerHTML = detailHtml(scored)
   statusEl.textContent =
     'This listing was scored from the text already on the page. It is not stored.'
+  if (tabId) {
+    chrome.tabs.sendMessage(tabId, { type: 'show-listing-score', scored })
+  }
 }
 
-function scoreListingText(text) {
+function showPageNote(tabId, note) {
+  chrome.scripting.executeScript(
+    {
+      target: { tabId },
+      func: (payload) => {
+        if (globalThis.__igShowListing) {
+          globalThis.__igShowListing(payload)
+        }
+      },
+      args: [{ note }],
+    },
+    () => {}
+  )
+}
+
+function scoreListingText(text, tabId) {
   const message = (text || '').trim()
   if (!message) {
-    statusEl.textContent = 'Open a job listing or message, then click InternGuard again.'
+    statusEl.textContent = 'Open the full job description, then click InternGuard again.'
+    showPageNote(tabId, 'Open one full Indeed job, then click the InternGuard icon again.')
     return
   }
-  fetch(`${API_BASE}/analyze/text`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: message }),
-  })
-    .then((response) => {
-      if (!response.ok) {
-        throw new Error('Listing request failed')
+  chrome.runtime.sendMessage(
+    { type: 'score-and-show', tabId, text: message, path: '/analyze/text' },
+    (response) => {
+      if (chrome.runtime.lastError || !response || !response.ok) {
+        statusEl.textContent = 'Start the InternGuard API on port 8000, then open this popup again.'
+        return
       }
-      return response.json()
-    })
-    .then((data) => {
-      showListingScore(data)
-    })
-    .catch(() => {
-      statusEl.textContent = 'Start the InternGuard API on port 8000, then open this popup again.'
-    })
+      showListingScore(response.data, tabId)
+    }
+  )
+}
+
+function pickFrame(frames) {
+  const rows = (frames || []).map((frame) => frame && frame.result).filter((row) => row && row.href)
+  const boards = rows.filter((row) => /linkedin\.com|indeed\.com/i.test(row.host || row.href))
+  if (!boards.length) {
+    return { kind: 'skip' }
+  }
+  const jobs = boards.filter((row) => row.hasJob && (row.text || '').trim())
+  if (jobs.length) {
+    jobs.sort((left, right) => right.text.length - left.text.length)
+    return { kind: 'text', text: jobs[0].text }
+  }
+  if (boards.some((row) => row.auth)) {
+    return { kind: 'auth' }
+  }
+  const longest = boards
+    .map((row) => (row.text || '').trim())
+    .filter(Boolean)
+    .sort((left, right) => right.length - left.length)[0]
+  if (longest) {
+    return { kind: 'text', text: longest }
+  }
+  return { kind: 'open-job' }
+}
+
+function collectFrames(tabId, allFrames) {
+  chrome.scripting.executeScript(
+    {
+      target: allFrames ? { tabId, allFrames: true } : { tabId },
+      func: () => (globalThis.__igReadFrame ? globalThis.__igReadFrame() : null),
+    },
+    (frames) => {
+      if (chrome.runtime.lastError) {
+        statusEl.textContent = 'Refresh this listing, then click InternGuard again.'
+        return
+      }
+      const picked = pickFrame(frames)
+      if (picked.kind === 'skip') {
+        return
+      }
+      if (picked.kind === 'auth') {
+        statusEl.textContent =
+          'Indeed is asking you to sign in. Open the job after you sign in, then click InternGuard again.'
+        showPageNote(
+          tabId,
+          'Indeed is asking you to sign in. Sign in, open the job, then click the InternGuard icon.'
+        )
+        return
+      }
+      if (picked.kind === 'open-job') {
+        statusEl.textContent = 'Open one full Indeed job, then click InternGuard again.'
+        showPageNote(tabId, 'Open one full Indeed job, then click the InternGuard icon again.')
+        return
+      }
+      scoreListingText(picked.text, tabId)
+    }
+  )
+}
+
+function prepareAndCollect(tabId, allFrames) {
+  const target = allFrames ? { tabId, allFrames: true } : { tabId }
+  chrome.scripting.executeScript(
+    {
+      target,
+      func: () => (globalThis.__igPrepareListing ? globalThis.__igPrepareListing() : false),
+    },
+    () => setTimeout(() => collectFrames(tabId, allFrames), 300)
+  )
+}
+
+function readListing(tabId) {
+  if (!chrome.scripting) {
+    statusEl.textContent = 'Refresh this listing, then click InternGuard again.'
+    return
+  }
+  chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['listing.js'] }, () => {
+    if (chrome.runtime.lastError) {
+      chrome.scripting.executeScript({ target: { tabId }, files: ['listing.js'] }, () => {
+        if (chrome.runtime.lastError) {
+          statusEl.textContent = 'Refresh this listing, then click InternGuard again.'
+          return
+        }
+        prepareAndCollect(tabId, false)
+      })
+      return
+    }
+    prepareAndCollect(tabId, true)
+  })
 }
 
 function loadActiveTab() {
@@ -134,14 +235,8 @@ function loadActiveTab() {
           'Gmail badges use subject, sender, and snippet already on the page. Opening a row here shows the same score and reasons.'
       })
     }
-    if (isListingUrl(url)) {
-      chrome.tabs.sendMessage(tab.id, { type: 'get-listing-text' }, (response) => {
-        if (chrome.runtime.lastError || !response || !response.ok) {
-          statusEl.textContent = 'Open a job listing or message, then click InternGuard again.'
-          return
-        }
-        scoreListingText(response.text)
-      })
+    if (!url || isListingUrl(url)) {
+      readListing(tab.id)
     }
   })
 }

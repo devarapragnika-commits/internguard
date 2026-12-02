@@ -91,6 +91,45 @@ class ListingScoreTests(unittest.TestCase):
         self.assertEqual(body["band"], expected["band"])
         self.assertEqual(body["reasons"], expected["reasons"])
 
+    def test_short_preview_does_not_hide_the_description(self):
+        html = """
+        <h1 class="job-details-jobs-unified-top-card__job-title">Microsoft internship — act now</h1>
+        <div id="job-details">About the job. Show more to read this short preview.</div>
+        <div class="jobs-box__html-content">
+          <p>You are selected for a Microsoft internship.</p>
+          <p>Kindly pay the registration fee to confirm your place.</p>
+          <p>Apply at http://microsoft.secure-login.tk/offer</p>
+        </div>
+        """
+        text = extract_listing_text(html)
+        self.assertIn("registration fee", text)
+        self.assertIn("http://microsoft.secure-login.tk/offer", text)
+        self.assertNotIn("short preview", text)
+
+    def test_hidden_apply_link_is_included_and_a_board_link_is_not(self):
+        html = """
+        <h1 class="job-details-jobs-unified-top-card__job-title">Microsoft internship — act now</h1>
+        <div id="job-details">
+          <p>You are selected for a Microsoft internship.</p>
+          <p>Kindly pay the registration fee to confirm your place.</p>
+          <a href="http://microsoft.secure-login.tk/offer">Apply here</a>
+          <a href="https://www.linkedin.com/jobs/view/123">View job</a>
+        </div>
+        """
+        text = extract_listing_text(html)
+        self.assertIn("http://microsoft.secure-login.tk/offer", text)
+        self.assertNotIn("linkedin.com", text)
+        scored = score_message(text)
+        self.assertGreater(scored["score"], 0)
+        self.assertIn("registration fee", " ".join(scored["reasons"]))
+
+    def test_job_board_url_alone_does_not_score(self):
+        result = score_message(
+            "Microsoft internship\nhttps://www.linkedin.com/jobs/view/123"
+        )
+        self.assertEqual(result["score"], 0)
+        self.assertEqual(result["reasons"], [])
+
     def test_legitimate_careers_post_stays_low(self):
         html = (FIXTURES / "linkedin_legit.html").read_text(encoding="utf-8")
         text = extract_listing_text(html)
@@ -109,6 +148,8 @@ class ListingExtensionTests(unittest.TestCase):
         self.assertIn("https://www.linkedin.com/*", scripts["listing.js"])
         self.assertIn("https://www.indeed.com/*", scripts["listing.js"])
         self.assertIn("get-listing-text", listing)
+        self.assertIn("textContent", listing)
+        self.assertIn("querySelectorAll", listing)
         self.assertIn("/analyze/text", popup)
         self.assertNotIn("localStorage", listing)
         self.assertNotIn("chrome.storage", listing)
